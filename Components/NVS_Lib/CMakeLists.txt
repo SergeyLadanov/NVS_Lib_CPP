@@ -7,6 +7,12 @@ target_include_directories(NVS_Lib PUBLIC Inc)
 target_compile_features(NVS_Lib PUBLIC cxx_std_11)
 
 option(NVS_CONF_DEBUG "Enable NVS diagnostic messages" ON)
+if(NVS_CONF_DEBUG)
+    include(cmake/tinylog.cmake)
+    target_compile_features(NVS_Lib PUBLIC cxx_std_20)
+    target_link_libraries(NVS_Lib PUBLIC tinylog)
+endif()
+
 option(NVS_CONF_USE_STRING_KEY "Use string keys instead of uint16_t keys" ON)
 target_compile_definitions(NVS_Lib PUBLIC
     NVS_CONF_DEBUG=$<BOOL:${NVS_CONF_DEBUG}>

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.14)
 
 # Название проекта
 project(NVS_Test)
@@ -34,6 +34,10 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${Includes}
 )
 
+include(Components/NVS_Lib/cmake/tinylog.cmake)
+target_compile_features(${EXECUTABLE} PRIVATE cxx_std_20)
+target_link_libraries(${EXECUTABLE} PRIVATE tinylog)
+
 # Подключение инструментов для работы с модулями
 include(common-tools.cmake)
 
@@ -62,7 +66,3 @@ endif ()
 if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
   message("Build for Windows")
 endif ()
-
-
-
-                    
