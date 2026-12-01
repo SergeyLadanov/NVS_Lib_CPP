@@ -1,67 +1,88 @@
 name: Release project
 
 on:
-  push:
-    tags:
-    - '*'
-      
-jobs:      
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    name: Read version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      tag: ${{ steps.read.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read VERSION
+        id: read
+        shell: bash
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error file=VERSION::Version '$version' is not a valid semantic version (expected x.y.z)."
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/$version" >/dev/null; then
+            echo "::error file=VERSION::Tag '$version' already exists. Update VERSION before releasing."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$version" >> "$GITHUB_OUTPUT"
+          echo "Releasing NVS_Lib $version"
+
   build:
     name: Building project
+    needs: version
     uses: ./.github/workflows/build.yml
+
   upload:
     name: Uploading files
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-latest
-    steps:
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
 
+    steps:
       - uses: actions/checkout@v4
 
+      - name: Add VERSION to library archive
+        run: cp VERSION Components/NVS_Lib/VERSION
 
-      - name: ZIP files
-        uses: thedoctor0/zip-release@master
-        with:
-          type: 'zip'
-          filename: 'release.zip'
-          directory: 'Components'
+      - name: Package NVS library
+        working-directory: Components
+        run: cmake -E tar cf "NVS_Lib_${TAG}.zip" --format=zip NVS_Lib
 
-
-      - name: Download build artifatcs
+      - name: Download Windows build artifacts
         uses: actions/download-artifact@v4
         with:
           name: Build_Output_Windows
 
-      - name: Download build artifatcs
+      - name: Download Linux build artifacts
         uses: actions/download-artifact@v4
         with:
           name: Build_Output_Linux
-          
-      - name: List of files
-        run: ls
 
+      - name: Prepare release assets
+        shell: bash
+        run: |
+          mv NVS_Test.exe "NVS_Test_amd64_Windows_${TAG}.exe"
+          mv NVS_Test "NVS_Test_amd64_Linux_${TAG}"
+          mv "Components/NVS_Lib_${TAG}.zip" "NVS_Lib_${TAG}.zip"
 
-      - name: Upload lib source files to release
-        uses: svenstaro/upload-release-action@v2
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: Components/release.zip
-          asset_name: NVS_Lib_$tag.zip
-          tag: ${{ github.ref }}
-
-        
-      - name: Upload Windows executable file to release
-        uses: svenstaro/upload-release-action@v2
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: NVS_Test.exe
-          asset_name: NVS_Test_amd64_Windows_$tag.exe
-          tag: ${{ github.ref }}
-          
-          
-      - name: Upload Linux executable file to release
-        uses: svenstaro/upload-release-action@v2
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: NVS_Test
-          asset_name: NVS_Test_amd64_Linux_$tag
-          tag: ${{ github.ref }}
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release create "$TAG" \
+            --target "$GITHUB_SHA" \
+            --title "NVS_Lib $TAG" \
+            --generate-notes \
+            "NVS_Lib_${TAG}.zip" \
+            "NVS_Test_amd64_Windows_${TAG}.exe" \
+            "NVS_Test_amd64_Linux_${TAG}"
