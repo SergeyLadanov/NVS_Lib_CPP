@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.10...3.21)
+cmake_minimum_required(VERSION 3.20)
 
 # Версия задаётся в файле VERSION в корне репозитория.
 # В релизном архиве рядом с библиотекой лежит его копия.
@@ -22,12 +22,11 @@ endif()
 add_library(NVS_Lib STATIC Src/NVS.cpp)
 add_library(NVS::NVS ALIAS NVS_Lib)
 target_include_directories(NVS_Lib PUBLIC Inc)
-target_compile_features(NVS_Lib PUBLIC cxx_std_11)
+target_compile_features(NVS_Lib PUBLIC cxx_std_23)
 
 option(NVS_CONF_DEBUG "Enable NVS diagnostic messages" ON)
 if(NVS_CONF_DEBUG)
     include(cmake/tinylog.cmake)
-    target_compile_features(NVS_Lib PUBLIC cxx_std_20)
     target_link_libraries(NVS_Lib PUBLIC tinylog)
 endif()
 

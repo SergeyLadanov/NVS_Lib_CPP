@@ -1,220 +1,72 @@
-
-#include "main.hpp"
 #include "NVS.hpp"
 #include "NVS_Tinylog.hpp"
+#include <array>
+#include <bit>
 
+namespace {
+using Page = std::array<uint8_t, 256>;
+Page firstPage, secondPage;
 
-
-static uint8_t PageBuffer1[256];
-static uint8_t PageBuffer2[256];
-
-class SettingsFlash_If : public NVS_IFlash
-{
-private:
-    void PageErase(uint8_t *mem_ptr, uint16_t sector, uint32_t sector_size) override
-    {
-        memset(mem_ptr, 0xFF, sector_size);
+class SettingsFlash final : public NVS_IFlash {
+    void PageErase(uint8_t *address, uint16_t, uint32_t size) override {
+        std::memset(address, 0xff, size);
     }
-
-
-    void WriteData(uint8_t * mem_ptr, uint8_t *data_ptr, uint32_t len) override
-    {
-        memcpy(mem_ptr, data_ptr, len);
-    }
-public:
-    SettingsFlash_If()
-    {
-        memset(PageBuffer1, 0xFF, sizeof(PageBuffer1));
-        memset(PageBuffer2, 0xFF, sizeof(PageBuffer2));
+    void WriteData(uint8_t *address, const uint8_t *source, uint32_t size) override {
+        std::memcpy(address, source, size);
     }
 };
 
-
-static const NVS::FlashDesc_t FlashDescriptor[] =
-{
-    {.MemPtr = (uint8_t *) PageBuffer1, .Size = sizeof(PageBuffer1), .Sector = 0},
-    {.MemPtr = (uint8_t *) PageBuffer2, .Size = sizeof(PageBuffer2), .Sector = 1},
+const NVS::FlashDesc_t pages[]{
+    {firstPage.data(), firstPage.size(), 0}, {secondPage.data(), secondPage.size(), 1}
 };
 
-
-static SettingsFlash_If FlashInterface;
-
-
-static NVS Storage(FlashInterface);
-static NVS CheckStorage(FlashInterface);
-
-static uint16_t ProbeU16 = 0x35;
-static uint16_t CheckProbeU16 = 0;
-
-char *StrProbe = (char *) "hello, world";
-char *CheckStrProbe = nullptr;
-
-
-struct ProbeStruct_t
-{
-    uint32_t a1;
-    uint32_t a2;
-};
-
-
-static ProbeStruct_t ProbeStruct = {35, 35};
-
-static ProbeStruct_t CheckProbeStruct;
-
-static ProbeStruct_t *CheckProbeStructPtr = nullptr;
-
-static uint16_t outsize = 0;
-
-
-#if NVS_CONF_USE_STRING_KEY != 0
-NVS_Key_t StringKey = "test_string";
-NVS_Key_t StructKey = "test_struct";
-NVS_Key_t U16Key = "test_u16";
-NVS_Key_t NoneKey = "test_u35";
+#if NVS_CONF_USE_STRING_KEY
+constexpr NVS_Key_t stringKey = "test_string", structKey = "test_struct", u16Key = "test_u16";
 #else
-typedef enum
-{   
-    STRING_KEY = 1,
-    STRUCT_KEY,
-    U16_KEY,
-    NONE_KEY
-}NVS_KEYS_t;
-
-NVS_Key_t StringKey = STRING_KEY;
-NVS_Key_t StructKey = STRUCT_KEY;
-NVS_Key_t U16Key = U16_KEY;
-NVS_Key_t NoneKey = NONE_KEY;
+constexpr NVS_Key_t stringKey = 1, structKey = 2, u16Key = 3;
 #endif
 
+struct Probe {
+    uint32_t a, b;
+    bool operator==(const Probe &) const = default;
+};
+constexpr Probe probe{35, 35};
+using ProbeBytes = std::array<uint8_t, sizeof(Probe)>;
+constexpr std::string_view greeting = "hello, world";
 
-
-
-static void Write(void)
+bool check(const NVS &storage)
 {
-    if (!Storage.SetValue(StringKey, StrProbe))
-    {
-        TINYLOG_PRINT("Write string success!\r\n");
-    }
-    else
-    {
-        TINYLOG_PRINT("Write string failed!\r\n");
-    }
-
-
-    if (!Storage.SetValue(StructKey, (uint8_t *) &ProbeStruct, sizeof(ProbeStruct)))
-    {
-        TINYLOG_PRINT("Write struct success!\r\n");
-    }
-    else
-    {
-        TINYLOG_PRINT("Write struct failed!\r\n");
-    }
-
-
-    if (!Storage.SetValue(U16Key, ProbeU16))
-    {
-        TINYLOG_PRINT("Write u16 success!\r\n");
-    }
-    else
-    {
-        TINYLOG_PRINT("Write u16 failed!\r\n");
-    }
+    uint16_t number{};
+    ProbeBytes bytes{};
+    uint16_t size{};
+    return storage.GetString(stringKey) == greeting &&
+           storage.GetValue(u16Key, number) == 0 && number == 0x35 &&
+           storage.GetArray(structKey, bytes, &size) == 0 && size == bytes.size() &&
+           std::bit_cast<Probe>(bytes) == probe;
 }
+} // namespace
 
-
-
-static void Check(NVS &storage_for_check)
+int main()
 {
-    CheckStrProbe = storage_for_check.GetString(StringKey);
+    firstPage.fill(0xff);
+    secondPage.fill(0xff);
+    SettingsFlash driver;
+    NVS storage(driver);
+    if (storage.Init(pages) != 0)
+        return 1;
 
-    if ((CheckStrProbe) && (!strcmp(CheckStrProbe, StrProbe)))
-    {
-        TINYLOG_PRINT("String validation success!\r\n");
+    const auto bytes = std::bit_cast<ProbeBytes>(probe);
+    for (unsigned i = 0; i < 35; ++i) {
+        if (storage.SetValue(stringKey, greeting) || storage.SetValue(structKey, bytes) ||
+            storage.SetValue(u16Key, uint16_t{0x35}))
+            return 1;
     }
-    else
-    {
-        TINYLOG_PRINT("String validation failed!\r\n");
-    }
+    if (!check(storage))
+        return 1;
+    TINYLOG_PRINT("Readback passed\r\n");
 
-
-    if (!storage_for_check.GetValue(U16Key, CheckProbeU16))
-    {
-        TINYLOG_PRINT("U16 read success!\r\n");
-    }
-    else
-    {
-        TINYLOG_PRINT("U16 read failed!\r\n");
-    }
-
-    if (ProbeU16 == CheckProbeU16)
-    {
-        TINYLOG_PRINT("U16 validation success!\r\n");
-    }
-    else
-    {
-        TINYLOG_PRINT("U16 validation failed!\r\n");
-    }
-
-
-
-    if (!storage_for_check.GetValue(NoneKey, CheckProbeU16))
-    {
-        TINYLOG_PRINT("U35 read success!\r\n");
-    }
-    else
-    {
-        TINYLOG_PRINT("U35 read failed! (Ok, key is not in storage)\r\n");
-    }
-
-
-    CheckProbeStructPtr = (ProbeStruct_t *)storage_for_check.GetArray(StructKey, &outsize);
-
-    if ((CheckProbeStructPtr) && (CheckProbeStructPtr->a1 == ProbeStruct.a1) && (CheckProbeStructPtr->a2 == ProbeStruct.a2) && (outsize == sizeof(ProbeStruct_t)))
-    {
-        TINYLOG_PRINT("Struct validation 1 success!\r\n");
-    }
-    else
-    {
-        TINYLOG_PRINT("Struct validation 1 failed!\r\n");
-    }
-
-    if ((!storage_for_check.GetArray(StructKey, (uint8_t *) &CheckProbeStruct, &outsize)) && (CheckProbeStruct.a1 == ProbeStruct.a1) && (CheckProbeStruct.a2 == ProbeStruct.a2) && (outsize == sizeof(ProbeStruct_t)))
-    {
-        TINYLOG_PRINT("Struct validation 2 success!\r\n");
-    }
-    else
-    {
-        TINYLOG_PRINT("Struct validation 2 failed!\r\n");
-    }
-}
-
-
-
-// Основная программа
-int main(void)
-{
-    Storage.Init((NVS::FlashDesc_t *) FlashDescriptor, 2);
-
-    for (uint8_t tries = 0; tries < 35; tries++)
-    {
-        Write();
-    }
-
-    TINYLOG_PRINT("\r\n\r\nTest immediatly...\r\n\r\n");
-    Check(Storage);
-
-    TINYLOG_PRINT("\r\n\r\n");
-
-    TINYLOG_PRINT("Initialization new storage in defined pages...\r\n");
-
-    CheckStorage.Init((NVS::FlashDesc_t *) FlashDescriptor, 2);
-
-    TINYLOG_PRINT("\r\n\r\nTest after reset...\r\n\r\n");
-    Check(CheckStorage);
-    TINYLOG_PRINT("\r\n\r\n");
-
-    // CheckStorage.Clear();
-    // Check(CheckStorage);
-    TINYLOG_PRINT("End");
-    return 0;  
+    NVS reopened(driver);
+    if (reopened.Init(pages) || !check(reopened))
+        return 1;
+    TINYLOG_PRINT("Readback after restart passed\r\n");
 }
