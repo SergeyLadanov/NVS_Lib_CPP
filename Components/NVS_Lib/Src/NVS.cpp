@@ -20,10 +20,10 @@ T readObject(const uint8_t *data)
 }
 
 template<class T>
-void writeObject(NVS_IFlash &flash, uint8_t *destination, const T &value)
+Bytes objectBytes(const T &value)
 {
     static_assert(std::is_trivially_copyable_v<T>);
-    flash.WriteData(destination, reinterpret_cast<const uint8_t *>(&value), sizeof(value));
+    return {reinterpret_cast<const uint8_t *>(&value), sizeof(value)};
 }
 
 Bytes pageBytes(const NVS::FlashDesc_t &page)
@@ -72,6 +72,13 @@ bool sameKey(const Header_t &left, const Header_t &right)
 #endif
 }
 
+// During flash programming any subset of the requested bit changes may finish.
+template<class T>
+bool onTransition(T value, T from, T to)
+{
+    return ((value ^ from) & ~(from ^ to)) == 0;
+}
+
 // The visitor receives only committed records. The returned offset also includes
 // released records and complete headers whose final commit was interrupted.
 template<class Visitor>
@@ -80,22 +87,26 @@ std::optional<std::size_t> walk(Bytes page, Visitor visit)
     std::size_t offset = pageHeaderSize;
     while (offset < page.size()) {
         const auto rest = page.subspan(offset);
-        if (rest.size() < sizeof(NVS_Tag_t))
-            break;
+        if (rest.size() < MEMORY_CELL_SIZE)
+            return isErased(rest) ? std::optional{offset} : std::nullopt;
         const auto tag = readObject<NVS_Tag_t>(rest.data());
-        if (tag == STATE_ERASED)
+        if (tag == STATE_ERASED && isErased(rest))
             break;
-        if (tag != TAG_START || rest.size() < MEMORY_CELL_SIZE)
-            return std::nullopt;
 
         const auto header = readObject<Header_t>(rest.data());
         const auto count = header.BlockCount;
         // Older writers allocated an extra block for exact multiples, including zero.
-        if (count == 0 || count == 0xff || count > NVS_CONF_MAXBINARYCELLS_COUNT + 2 ||
-            count > rest.size() / MEMORY_CELL_SIZE)
-            return std::nullopt;
-        const std::size_t extent = count * MEMORY_CELL_SIZE;
         const auto state = readObject<NVS_State_t>(rest.data() + sizeof(Header_t));
+        if (tag != TAG_START || count == 0 || count == 0xff ||
+            count > NVS_CONF_MAXBINARYCELLS_COUNT + 2 || count > rest.size() / MEMORY_CELL_SIZE) {
+            // Only the header write can have started. Keep its confirmed prefix
+            // readable, but force the next writer to move to an erased page.
+            if (state == STATE_ERASED && onTransition(tag, STATE_ERASED, TAG_START) &&
+                isErased(rest.subspan(MEMORY_CELL_SIZE)))
+                return page.size();
+            return std::nullopt;
+        }
+        const std::size_t extent = count * MEMORY_CELL_SIZE;
         if (state == STATE_VALID) {
 #if NVS_CONF_USE_STRING_KEY
             if (!std::memchr(header.Key, '\0', sizeof(header.Key)))
@@ -114,7 +125,8 @@ std::optional<std::size_t> walk(Bytes page, Visitor visit)
                 return std::nullopt;
             }
             visit(offset, header, rest.first(extent), rest.subspan(MEMORY_CELL_SIZE, length));
-        } else if (state != STATE_RELEASED && state != STATE_ERASED) {
+        } else if (!onTransition(state, STATE_ERASED, STATE_VALID) &&
+                   !onTransition(state, STATE_VALID, STATE_RELEASED)) {
             return std::nullopt;
         }
         offset += extent;
@@ -138,6 +150,40 @@ bool validPages(std::span<const NVS::FlashDesc_t> pages)
     }
     return !pages.empty();
 }
+
+std::optional<std::size_t> newestPage(std::span<const NVS::FlashDesc_t> pages)
+{
+    std::optional<std::size_t> newest;
+    uint32_t generation = 0;
+    for (std::size_t i = 0; i < pages.size(); ++i) {
+        const auto h = readObject<NVS_Page::Header_t>(pages[i].MemPtr);
+        if (h.StartTag != TAG_START || h.State != STATE_VALID)
+            continue;
+        if (!newest || (h.Number != generation && h.Number - generation < 0x80000000u)) {
+            newest = i;
+            generation = h.Number;
+        }
+    }
+    return newest;
+}
+
+bool canInitialize(std::span<const NVS::FlashDesc_t> pages)
+{
+    const NVS_Page::Header_t initial{TAG_START, 0, STATE_ERASED, STATE_VALID};
+    const auto first = pageBytes(pages.front());
+    const auto expected = objectBytes(initial);
+    constexpr auto stateOffset = offsetof(NVS_Page::Header_t, State);
+    if (!isErased(first.subspan(stateOffset, sizeof(NVS_State_t))) &&
+        !std::ranges::equal(first.first(stateOffset), expected.first(stateOffset)))
+        return false;
+    const auto erased = objectBytes(STATE_ERASED);
+    for (std::size_t i = 0; i < pageHeaderSize; ++i) {
+        if (!onTransition(first[i], erased[i % erased.size()], expected[i]))
+            return false;
+    }
+    return isErased(first.subspan(pageHeaderSize)) &&
+           std::ranges::all_of(pages.subspan(1), [](const auto &p) { return isErased(pageBytes(p)); });
+}
 } // namespace
 
 NVS::NVS(NVS_IFlash &driver, const FlashDesc_t *pages, uint32_t count) : flash(driver)
@@ -155,37 +201,27 @@ int8_t NVS::Init(const FlashDesc_t *pages, uint32_t count)
 
 int8_t NVS::Init(std::span<const FlashDesc_t> pages)
 {
-    ready = false;
+    status = Status::Closed;
     descriptors = {};
     if (!validPages(pages))
         return -1;
     descriptors = pages;
-    bool found = false;
-    for (std::size_t i = 0; i < pages.size(); ++i) {
-        const auto header = readObject<NVS_Page::Header_t>(pages[i].MemPtr);
-        if (header.StartTag != TAG_START || header.State != STATE_VALID)
-            continue;
-        // Adjacent generations may both be committed after a reset, including at wrap.
-        if (!found || (header.Number != generation && header.Number - generation < 0x80000000u)) {
-            current = i;
-            generation = header.Number;
-            found = true;
-        }
-    }
-    if (!found) {
+    if (auto active = newestPage(pages)) {
+        current = *active;
+        generation = readObject<NVS_Page::Header_t>(pages[current].MemPtr).Number;
+    } else {
         current = 0;
         generation = 0;
-        if (!isErased(pageBytes(pages[0])))
+        if (!canInitialize(pages) || !ErasePage(current) || !PreparePage(current, generation))
             return -1;
-        ErasePage(current);
-        PreparePage(current, generation);
     }
     const auto page = pageBytes(pages[current]);
     const auto end = walk(page, [](auto&&...) {});
-    // A torn header can leave an erased tag followed by programmed bytes.
-    ready = end && isErased(page.subspan(*end));
-    NVS_LOG("NVS page {} ready: {}\r\n", static_cast<uint32_t>(current), static_cast<unsigned>(ready));
-    return ready ? 0 : -1;
+    if (!end)
+        return -1;
+    status = Status::Ready;
+    NVS_LOG("NVS page {} ready\r\n", static_cast<uint32_t>(current));
+    return 0;
 }
 
 int8_t NVS::Init()
@@ -193,22 +229,42 @@ int8_t NVS::Init()
     return Init(descriptors);
 }
 
-void NVS::ErasePage(std::size_t index)
+bool NVS::IsCurrent() const
 {
-    const auto &p = descriptors[index];
-    flash.PageErase(p.MemPtr, p.Sector, p.Size);
+    return status == Status::Ready && newestPage(descriptors) == current &&
+           readObject<NVS_Page::Header_t>(descriptors[current].MemPtr).Number == generation;
 }
 
-void NVS::PreparePage(std::size_t index, uint32_t number)
+bool NVS::ErasePage(std::size_t index)
+{
+    const auto &p = descriptors[index];
+    if (flash.PageErase(p.MemPtr, p.Sector, p.Size))
+        return true;
+    status = Status::FlashError;
+    return false;
+}
+
+bool NVS::Write(uint8_t *destination, Bytes bytes)
+{
+    if (flash.WriteData(destination, bytes.data(), static_cast<uint32_t>(bytes.size())))
+        return true;
+    status = Status::FlashError;
+    return false;
+}
+
+bool NVS::PreparePage(std::size_t index, uint32_t number)
 {
     const NVS_Page::Header_t header{TAG_START, number, STATE_ERASED, STATE_VALID};
-    writeObject(flash, descriptors[index].MemPtr, header);
+    constexpr auto stateOffset = offsetof(NVS_Page::Header_t, State);
+    auto *dest = descriptors[index].MemPtr;
+    return Write(dest, objectBytes(header).first(stateOffset)) &&
+           Write(dest + stateOffset, objectBytes(STATE_VALID));
 }
 
 std::optional<NVS::Record> NVS::FindCell(NVS_Key_t key) const
 {
     Header_t search{};
-    if (!ready || !setKey(search, key))
+    if (!IsCurrent() || !setKey(search, key))
         return std::nullopt;
     std::optional<Record> result;
     const auto end = walk(pageBytes(descriptors[current]),
@@ -290,7 +346,7 @@ int8_t NVS::WriteArray(NVS_Key_t key, Bytes input, bool appendNul)
 
 int8_t NVS::WriteCell(NVS_Key_t key, Header_t header, Bytes payload)
 {
-    if (!ready || !setKey(header, key))
+    if (!IsCurrent() || !setKey(header, key))
         return -1;
     header.StartTag = TAG_START;
     header.BlockCount = static_cast<uint8_t>(1 + payload.size() / MEMORY_CELL_SIZE);
@@ -314,53 +370,59 @@ int8_t NVS::WriteCell(NVS_Key_t key, Header_t header, Bytes payload)
         const auto capacity = descriptors[target].Size - pageHeaderSize;
         if (target == current || live > capacity || size > capacity - live)
             return -1;
-        ErasePage(target);
+        if (!ErasePage(target))
+            return -1;
         offset = pageHeaderSize;
         walk(source, [&](std::size_t, const Header_t &old, Bytes raw, Bytes) {
-            if (!sameKey(old, header)) {
-                flash.WriteData(descriptors[target].MemPtr + offset, raw.data(), static_cast<uint32_t>(raw.size()));
+            if (status == Status::Ready && !sameKey(old, header) &&
+                Write(descriptors[target].MemPtr + offset, raw)) {
                 offset += raw.size();
             }
         });
+        if (status == Status::FlashError)
+            return -1;
     } else if (!isErased(source.subspan(offset, size))) {
         return -1;
     }
 
     auto *dest = descriptors[target].MemPtr + offset;
-    writeObject(flash, dest, header);
-    if (!payload.empty())
-        flash.WriteData(dest + MEMORY_CELL_SIZE, payload.data(), static_cast<uint32_t>(payload.size()));
-    writeObject(flash, dest + sizeof(Header_t), STATE_VALID);
+    if (!Write(dest, objectBytes(header)) ||
+        (!payload.empty() && !Write(dest + MEMORY_CELL_SIZE, payload)) ||
+        !Write(dest + sizeof(Header_t), objectBytes(STATE_VALID)))
+        return -1;
 
     if (target != current) {
-        PreparePage(target, generation + 1);
-        writeObject(flash, descriptors[current].MemPtr + offsetof(NVS_Page::Header_t, State), STATE_RELEASED);
+        if (!PreparePage(target, generation + 1) ||
+            !Write(descriptors[current].MemPtr + offsetof(NVS_Page::Header_t, State), objectBytes(STATE_RELEASED)))
+            return -1;
         current = target;
         ++generation;
         NVS_LOG("NVS migrated to page {}\r\n", static_cast<uint32_t>(target));
     } else if (previous) {
-        writeObject(flash, descriptors[current].MemPtr + *previous + sizeof(Header_t), STATE_RELEASED);
+        if (!Write(descriptors[current].MemPtr + *previous + sizeof(Header_t), objectBytes(STATE_RELEASED)))
+            return -1;
     }
     return 0;
 }
 
-void NVS::RemoveValue(NVS_Key_t key)
+int8_t NVS::RemoveValue(NVS_Key_t key)
 {
     Header_t search{};
-    if (!ready || !setKey(search, key))
-        return;
+    if (!IsCurrent() || !setKey(search, key))
+        return -1;
     const auto page = pageBytes(descriptors[current]);
     if (!walk(page, [](auto&&...) {}))
-        return;
+        return -1;
     walk(page, [&](std::size_t offset, const Header_t &header, Bytes, Bytes) {
-        if (sameKey(header, search))
-            writeObject(flash, descriptors[current].MemPtr + offset + sizeof(Header_t), STATE_RELEASED);
+        if (status == Status::Ready && sameKey(header, search))
+            Write(descriptors[current].MemPtr + offset + sizeof(Header_t), objectBytes(STATE_RELEASED));
     });
+    return status == Status::Ready ? 0 : -1;
 }
 
 uint32_t NVS::GetAvaliableSpaceInBytes() const
 {
-    if (!ready)
+    if (!IsCurrent())
         return 0;
     const auto page = pageBytes(descriptors[current]);
     std::size_t live = 0;
@@ -378,15 +440,25 @@ uint32_t NVS::GetAvaliableSpaceInBlocks() const
     return GetAvaliableSpaceInBytes() / MEMORY_CELL_SIZE;
 }
 
-void NVS::Clear()
+int8_t NVS::Clear()
 {
-    if (!validPages(descriptors))
-        return;
-    ready = false;
-    for (std::size_t i = 0; i < descriptors.size(); ++i)
-        ErasePage(i);
-    current = 0;
-    generation = 0;
-    PreparePage(current, generation);
-    ready = true;
+    if (!validPages(descriptors) || status == Status::FlashError ||
+        (status == Status::Ready && !IsCurrent()))
+        return -1;
+    const auto active = newestPage(descriptors);
+    const auto next = active ? (*active + 1) % descriptors.size() : 0;
+    const uint32_t seq = active ? readObject<NVS_Page::Header_t>(descriptors[*active].MemPtr).Number + 1u : 0u;
+    if (!ErasePage(next) || !PreparePage(next, seq))
+        return -1;
+    if (active && *active != next &&
+        !Write(descriptors[*active].MemPtr + offsetof(NVS_Page::Header_t, State), objectBytes(STATE_RELEASED)))
+        return -1;
+    for (std::size_t i = 0; i < descriptors.size(); ++i) {
+        if (i != next && !ErasePage(i))
+            return -1;
+    }
+    current = next;
+    generation = seq;
+    status = Status::Ready;
+    return 0;
 }

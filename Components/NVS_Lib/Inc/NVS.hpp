@@ -60,10 +60,10 @@ public:
     std::optional<std::span<const uint8_t>> GetArray(NVS_Key_t key) const;
     int8_t GetArray(NVS_Key_t key, std::span<uint8_t> destination, uint16_t *size = nullptr) const;
 
-    void RemoveValue(NVS_Key_t key);
+    int8_t RemoveValue(NVS_Key_t key);
     uint32_t GetAvaliableSpaceInBytes() const;
     uint32_t GetAvaliableSpaceInBlocks() const;
-    void Clear();
+    int8_t Clear();
 
 private:
     struct Record {
@@ -74,12 +74,15 @@ private:
     std::optional<Record> FindCell(NVS_Key_t key) const;
     int8_t WriteCell(NVS_Key_t key, NVS_Cell::Header_t header, std::span<const uint8_t> payload);
     int8_t WriteArray(NVS_Key_t key, std::span<const uint8_t> input, bool appendNul);
-    void PreparePage(std::size_t index, uint32_t number);
-    void ErasePage(std::size_t index);
+    bool IsCurrent() const;
+    bool PreparePage(std::size_t index, uint32_t number);
+    bool ErasePage(std::size_t index);
+    bool Write(std::uint8_t *destination, std::span<const uint8_t> bytes);
 
     NVS_IFlash &flash;
     std::span<const FlashDesc_t> descriptors;
     std::size_t current = 0;
     uint32_t generation = 0;
-    bool ready = false;
+    enum class Status { Closed, Ready, FlashError };
+    Status status = Status::Closed;
 };

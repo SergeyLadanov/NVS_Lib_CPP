@@ -60,9 +60,12 @@ target_link_libraries(firmware PRIVATE NVS::NVS)
 - `SetValue` принимает скаляр поддерживаемого типа, строку или `std::span<const uint8_t>`. Слишком длинный ключ или значение возвращают ошибку. Для строки в максимальный размер входит завершающий ноль. `GetValue(key, out)` проверяет точный тип перед чтением.
 - `GetArray(key)` возвращает `std::optional<std::span<const uint8_t>>`, `GetString(key)` — `std::optional<std::string_view>`. Пустой `optional` означает отсутствие подходящей записи. Представление действительно до изменения хранилища. Строки и массивы используют прежний общий тег. Для чтения строки необходим завершающий ноль внутри сохранённого значения.
 - Для копирования используйте `storage.GetArray(key, std::span{buffer}, &size)`. При недостаточной ёмкости метод возвращает `-1`, сообщает требуемый размер и сохраняет содержимое буфера. Указатель на буфер передавайте вместе с его фактической ёмкостью через `std::span{ptr, capacity}`.
-- В драйвере измените тип источника `WriteData` на `const uint8_t*`. Метод должен синхронно завершать запись перед возвратом. Для чтения слов из входного буфера используйте `std::memcpy` в выровненную локальную переменную.
+- Методы драйвера `PageErase` и `WriteData` возвращают `bool`. Возвращайте `true` только после успешного завершения всей операции. При отказе драйвера текущая операция возвращает `-1`. Перед дальнейшей работой снова вызовите `Init()` и прочитайте значение, поскольку новая версия могла успеть зафиксироваться. `RemoveValue` и `Clear` также возвращают `0` при успехе и `-1` при ошибке.
+- Если другой экземпляр переключил активную страницу, устаревший экземпляр отклоняет операции до повторного `Init()`. Приложение должно сериализовать весь вызов каждого метода для общего раздела.
 
-Корректные записи прежнего формата читаются при прежних настройках формата и порядке байтов, в том числе массивы с дополнительным блоком заполнения. При повреждённых метаданных активной страницы `Init` возвращает ошибку. `Clear()` явно стирает все настроенные страницы.
+Корректные записи прежнего формата читаются при прежних настройках формата и порядке байтов, в том числе массивы с дополнительным блоком заполнения. После прерванной записи библиотека сохраняет доступ к подтверждённым данным. Если размер незавершённой записи определить невозможно, для следующей записи нужна резервная страница. При противоречивых метаданных подтверждённой записи `Init` возвращает ошибку. Для явного форматирования используйте `Clear()`.
+
+Тесты восстановления моделируют последовательное программирование и стирание страницы с отключением после любого байта. При выборе активной страницы библиотека доверяет маркеру и номеру поколения в заголовке. Если прерванное аппаратное стирание может оставить действующий маркер с изменённым номером поколения, формат не позволяет надёжно выбрать последнюю страницу.
 
 ## Расход FLASH и RAM на ARM Cortex-M
 
@@ -124,7 +127,7 @@ static void MX_GPIO_Init(void);
 class SettingsFlash_If : public NVS_IFlash
 {
 private:
-    void PageErase(uint8_t *mem_ptr, uint16_t sector, uint32_t sector_size) override
+    bool PageErase(uint8_t *mem_ptr, uint16_t sector, uint32_t sector_size) override
     {
     	FLASH_EraseInitTypeDef EraseDescr =
     	{
@@ -135,30 +138,34 @@ private:
 
     	uint32_t Status = 0;
         //memset(mem_ptr, 0xFF, sector_size);
-    	HAL_FLASH_Unlock();
+        if (HAL_FLASH_Unlock() != HAL_OK)
+            return false;
 
 	    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP);
 	    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_WRPERR);
 	    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_PGERR);
 
-    	HAL_FLASHEx_Erase(&EraseDescr, &Status);
-    	HAL_FLASH_Lock();
+        const bool erased = HAL_FLASHEx_Erase(&EraseDescr, &Status) == HAL_OK;
+        return HAL_FLASH_Lock() == HAL_OK && erased;
     }
 
 
-    void WriteData(uint8_t *mem_ptr, const uint8_t *data_ptr, uint32_t len) override
+    bool WriteData(uint8_t *mem_ptr, const uint8_t *data_ptr, uint32_t len) override
     {
         if (len % sizeof(uint32_t) || reinterpret_cast<uintptr_t>(mem_ptr) % sizeof(uint32_t))
-            Error_Handler();
-        HAL_FLASH_Unlock();
+            return false;
+        if (HAL_FLASH_Unlock() != HAL_OK)
+            return false;
         for (uint32_t i = 0; i < len; i += sizeof(uint32_t))
         {
             uint32_t word;
             std::memcpy(&word, data_ptr + i, sizeof(word));
-            if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, reinterpret_cast<uintptr_t>(mem_ptr + i), word) != HAL_OK)
-                Error_Handler();
+            if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, reinterpret_cast<uintptr_t>(mem_ptr + i), word) != HAL_OK) {
+                HAL_FLASH_Lock();
+                return false;
+            }
         }
-        HAL_FLASH_Lock();
+        return HAL_FLASH_Lock() == HAL_OK;
     }
 public:
     SettingsFlash_If()

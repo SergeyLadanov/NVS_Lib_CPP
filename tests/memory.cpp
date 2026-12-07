@@ -21,15 +21,22 @@ constexpr auto limit = MAX_BINARY_BYTES;
 class RamFlash final : public NVS_IFlash {
 public:
     unsigned erases = 0;
-    void PageErase(uint8_t *ptr, uint16_t, uint32_t size) override {
+    std::size_t remaining = SIZE_MAX;
+    bool PageErase(uint8_t *ptr, uint16_t, uint32_t size) override {
         ++erases;
-        std::memset(ptr, 0xff, size);
+        const auto written = std::min<std::size_t>(remaining, size);
+        std::memset(ptr, 0xff, written);
+        remaining -= written;
+        return written == size;
     }
-    void WriteData(uint8_t *dst, const uint8_t *src, uint32_t size) override {
-        for (uint32_t i = 0; i < size; ++i) {
+    bool WriteData(uint8_t *dst, const uint8_t *src, uint32_t size) override {
+        const auto written = std::min<std::size_t>(remaining, size);
+        for (std::size_t i = 0; i < written; ++i) {
             CHECK((dst[i] & src[i]) == src[i]);
             dst[i] = src[i];
         }
+        remaining -= written;
+        return written == size;
     }
 };
 
@@ -208,6 +215,134 @@ void initialization()
     CHECK(storage.SetValue(other, true) != 0);
     CHECK(backing.front() == 0xff);
 }
+
+void rejectOccupiedRegion()
+{
+    Store<prefix + block> s;
+    s.a.fill(0xff);
+    s.b.back() = 0;
+    const auto before = s.driver.erases;
+    CHECK(s.nvs.Init() != 0);
+    CHECK(s.driver.erases == before && s.b.back() == 0);
+    CHECK(s.nvs.Clear() == 0);
+    CHECK(s.nvs.Init() == 0);
+}
+
+void staleHandle()
+{
+    Store<prefix + 2 * block> s;
+    CHECK(s.nvs.SetValue(key, uint16_t{1}) == 0);
+    NVS second(s.driver);
+    CHECK(second.Init(s.pages) == 0);
+    CHECK(s.nvs.SetValue(other, true) == 0);
+    CHECK(s.nvs.SetValue(key, uint16_t{2}) == 0);
+    const auto before = s.driver.erases;
+    CHECK(second.SetValue(key, uint16_t{3}) != 0);
+    CHECK(second.RemoveValue(other) != 0 && second.Clear() != 0);
+    CHECK(s.driver.erases == before);
+    uint16_t value{};
+    CHECK(second.GetValue(key, value) != 0);
+    CHECK(second.Init() == 0 && second.GetValue(key, value) == 0 && value == 2);
+}
+
+void interruptedUpdate(bool rotate)
+{
+    if constexpr (limit < block)
+        return;
+    constexpr std::size_t capacity = prefix + 5 * block;
+    for (std::size_t cut = 0; cut < 4 * capacity; ++cut) {
+        Store<capacity> s;
+        CHECK(s.nvs.SetValue(other, true) == 0);
+        CHECK(s.nvs.SetValue(key, uint16_t{19}) == 0);
+        if (rotate) {
+            for (int i = 0; i < 3; ++i)
+                CHECK(s.nvs.SetValue(key, uint16_t{19}) == 0);
+        }
+        NVS peer(s.driver);
+        CHECK(peer.Init(s.pages) == 0);
+        std::array<uint8_t, block> replacement{};
+        replacement.fill(42);
+        s.driver.remaining = cut;
+        const auto result = s.nvs.SetValue(key, replacement);
+        s.driver.remaining = SIZE_MAX;
+        if (result != 0) {
+            CHECK(s.nvs.SetValue(other, false) != 0);
+            CHECK(s.nvs.Clear() != 0);
+        }
+        CHECK(s.nvs.Init() == 0);
+        bool keep{};
+        CHECK(s.nvs.GetValue(other, keep) == 0 && keep);
+        uint16_t old{};
+        auto data = s.nvs.GetArray(key);
+        if (data) {
+            CHECK(std::ranges::equal(*data, replacement));
+            if (rotate) {
+                // The new page can be committed even if releasing the old one failed.
+                CHECK(peer.SetValue(other, false) != 0 && peer.Clear() != 0);
+            }
+        } else {
+            CHECK(result != 0 && s.nvs.GetValue(key, old) == 0 && old == 19);
+        }
+        CHECK(s.nvs.SetValue(key, uint16_t{20}) == 0);
+        CHECK(s.nvs.GetValue(key, old) == 0 && old == 20);
+        if (result == 0)
+            return;
+    }
+    CHECK(false);
+}
+
+void interruptedInitialization()
+{
+    constexpr std::size_t capacity = prefix + block;
+    for (std::size_t cut = 0; cut <= capacity + prefix; ++cut) {
+        std::array<uint8_t, capacity> bytes;
+        bytes.fill(0xff);
+        const NVS::FlashDesc_t page{bytes.data(), capacity, 0};
+        RamFlash driver;
+        driver.remaining = cut;
+        NVS nvs(driver, &page, 1);
+        const auto result = nvs.Init();
+        CHECK((result == 0) == (cut == capacity + prefix));
+        driver.remaining = SIZE_MAX;
+        CHECK(nvs.Init() == 0 && nvs.SetValue(key, true) == 0);
+    }
+}
+
+void interruptedClear()
+{
+    constexpr std::size_t capacity = prefix + 2 * block;
+    for (std::size_t cut = 0; cut < 4 * capacity; ++cut) {
+        Store<capacity> s;
+        CHECK(s.nvs.SetValue(key, true) == 0 && s.nvs.SetValue(other, true) == 0);
+        s.driver.remaining = cut;
+        const auto result = s.nvs.Clear();
+        s.driver.remaining = SIZE_MAX;
+        if (result != 0)
+            CHECK(s.nvs.RemoveValue(key) != 0);
+        CHECK(s.nvs.Init() == 0);
+        bool value{};
+        const bool hasKey = s.nvs.GetValue(key, value) == 0;
+        CHECK(hasKey == (s.nvs.GetValue(other, value) == 0));
+        if (result == 0) {
+            CHECK(!hasKey);
+            return;
+        }
+    }
+    CHECK(false);
+}
+
+void failedRemoval()
+{
+    Store<prefix + block> s;
+    CHECK(s.nvs.SetValue(key, true) == 0);
+    s.driver.remaining = 0;
+    CHECK(s.nvs.RemoveValue(key) != 0);
+    s.driver.remaining = SIZE_MAX;
+    CHECK(s.nvs.RemoveValue(key) != 0 && s.nvs.Init() == 0);
+    bool present{};
+    CHECK(s.nvs.GetValue(key, present) == 0 && present);
+    CHECK(s.nvs.RemoveValue(key) == 0 && s.nvs.GetValue(key, present) != 0);
+}
 } // namespace
 
 int main()
@@ -218,4 +353,11 @@ int main()
     invalidRecords();
     deterministicPadding();
     initialization();
+    rejectOccupiedRegion();
+    staleHandle();
+    interruptedUpdate(false);
+    interruptedUpdate(true);
+    interruptedInitialization();
+    interruptedClear();
+    failedRemoval();
 }

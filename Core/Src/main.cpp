@@ -8,11 +8,13 @@ using Page = std::array<uint8_t, 256>;
 Page firstPage, secondPage;
 
 class SettingsFlash final : public NVS_IFlash {
-    void PageErase(uint8_t *address, uint16_t, uint32_t size) override {
+    bool PageErase(uint8_t *address, uint16_t, uint32_t size) override {
         std::memset(address, 0xff, size);
+        return true;
     }
-    void WriteData(uint8_t *address, const uint8_t *source, uint32_t size) override {
+    bool WriteData(uint8_t *address, const uint8_t *source, uint32_t size) override {
         std::memcpy(address, source, size);
+        return true;
     }
 };
 
